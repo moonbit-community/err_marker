@@ -1,0 +1,728 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Generate src/internal/ucd/tables.mbt and
+/// src/internal/ucd/grapheme_break_conformance_test.mbt from the Unicode
+/// Character Database.
+///
+/// The UCD version and the sha256 of every input file are pinned in
+/// tools/ucd/SOURCES. Files are read from tools/ucd/cache/ (or --ucd DIR) and
+/// downloaded from unicode.org when missing; every file is checked against its
+/// sha256 before use.
+///
+/// Usage:
+///   moon run tools/gen_unicode_tables.mbtx          # regenerate the tables
+///   moon run tools/gen_unicode_tables.mbtx --check  # fail if checked-in files differ
+///
+/// After regenerating, run `moon fmt`. --check compares the Unicode version and
+/// the numbers in every table, not the layout, so formatting never makes it fail.
+let max_codepoint : Int32 = 0x110000
+
+///|
+// Grapheme_Cluster_Break values, in the order of the MoonBit enum `Gcb`.
+let gcb_names : Array[String] = [
+  "Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend",
+  "SpacingMark", "L", "V", "T", "LV", "LVT",
+]
+
+///|
+// Indic_Conjunct_Break values, in the order of the MoonBit enum `Incb`.
+let incb_names : Array[String] = ["None", "Linker", "Consonant", "Extend"]
+
+///|
+async fn[T] die(msg : String) -> T {
+  @stdio.stderr.text.write("\{msg}\n") catch {
+    _ => ()
+  }
+  @env.exit(1)
+}
+
+///|
+async fn find_repo_root() -> @path.Path {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut dir = @path.Path(start)
+  while true {
+    if @fs.exists((dir / @path.Path("tools/ucd/SOURCES")).to_string()) {
+      return dir
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      die(
+        "could not find tools/ucd/SOURCES in \{start} or any parent directory",
+      )
+    }
+    dir = parent
+  }
+  dir
+}
+
+///|
+fn split_ws(s : StringView) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in s {
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+      if !buf.is_empty() {
+        out.push(buf.to_string())
+        buf.reset()
+      }
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  if !buf.is_empty() {
+    out.push(buf.to_string())
+  }
+  out
+}
+
+///|
+fn parse_hex(s : StringView) -> Int32? {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc : Int32 = 0
+  for ch in s {
+    let d : Int32 = if ch >= '0' && ch <= '9' {
+      ch.to_int() - '0'.to_int()
+    } else if ch >= 'a' && ch <= 'f' {
+      ch.to_int() - 'a'.to_int() + 10
+    } else if ch >= 'A' && ch <= 'F' {
+      ch.to_int() - 'A'.to_int() + 10
+    } else {
+      return None
+    }
+    acc = (acc << 4) | d
+  }
+  Some(acc)
+}
+
+///|
+fn parse_dec(s : StringView) -> Int32? {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc : Int32 = 0
+  for ch in s {
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    acc = acc * 10 + (ch.to_int() - '0'.to_int())
+  }
+  Some(acc)
+}
+
+///|
+fn bytes_to_hex(bytes : Bytes) -> String {
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder(capacity=bytes.length() * 2)
+  for b in bytes {
+    let v = b.to_int()
+    sb.write_char(hex.code_unit_at(v >> 4).to_int().unsafe_to_char())
+    sb.write_char(hex.code_unit_at(v & 0xF).to_int().unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+async fn read_sources(
+  sources_path : String,
+) -> (String, Array[(String, String)]) {
+  let text = @fs.read_text(sources_path)
+  let mut version : String? = None
+  let files : Array[(String, String)] = []
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line.length() == 0 || line.has_prefix("#") {
+      continue
+    }
+    let parts = split_ws(line)
+    if parts.length() >= 2 && parts[0] == "version" {
+      version = Some(parts[1])
+    } else if parts.length() >= 2 {
+      files.push((parts[1], parts[0]))
+    } else {
+      die("malformed line in \{sources_path}: \{line}")
+    }
+  }
+  match version {
+    Some(v) => (v, files)
+    None => die("SOURCES has no version line")
+  }
+}
+
+///|
+async fn fetch_files(
+  version : String,
+  files : Array[(String, String)],
+  ucd_dir : @path.Path,
+) -> Map[String, String] {
+  let paths : Map[String, String] = Map([])
+  for entry in files {
+    let (rel_path, expected_sha) = entry
+    let local_path = ucd_dir / @path.Path(rel_path)
+    let local_str = local_path.to_string()
+    if !@fs.exists(local_str) {
+      let parent = local_path.dirname().to_string()
+      @fs.mkdir(parent, recursive=true, allow_existing=true)
+      let url = "https://www.unicode.org/Public/\{version}/ucd/\{rel_path}"
+      let (resp, body) = @async.with_timeout(60_000, () => @http.get(url))
+      if resp.code != 200 {
+        die("failed to download \{url}: HTTP \{resp.code} \{resp.reason}")
+      }
+      @fs.write_binary(local_str, body.binary(), create_mode=CreateOrTruncate)
+    }
+    let data = @fs.read_binary(local_str)
+    let digest = bytes_to_hex(@sha256.sum256(data))
+    if digest != expected_sha {
+      die("sha256 mismatch for \{rel_path}: \{digest} != \{expected_sha}")
+    }
+    paths[rel_path] = local_str
+  }
+  paths
+}
+
+///|
+async fn parse_records(path : String) -> Array[(Int32, Int32, Array[String])] {
+  let text = @fs.read_text(path)
+  let out : Array[(Int32, Int32, Array[String])] = []
+  for raw_line in text.split("\n") {
+    let without_comment = match raw_line.split_once("#") {
+      Some((before, _)) => before
+      None => raw_line
+    }
+    let line = without_comment.trim()
+    if line.length() == 0 {
+      continue
+    }
+    let fields : Array[String] = []
+    for part in line.split(";") {
+      fields.push(part.trim().to_owned())
+    }
+    if fields.length() < 2 {
+      continue
+    }
+    let cps = fields[0]
+    let (a, b) = match cps.split_once("..") {
+      Some((left, right)) =>
+        match (parse_hex(left), parse_hex(right)) {
+          (Some(x), Some(y)) => (x, y)
+          _ => die("invalid code point range '\{cps}' in \{path}")
+        }
+      None =>
+        match parse_hex(cps) {
+          Some(c) => (c, c)
+          None => die("invalid code point '\{cps}' in \{path}")
+        }
+    }
+    let rest : Array[String] = []
+    for i in 1..<fields.length() {
+      rest.push(fields[i])
+    }
+    out.push((a, b, rest))
+  }
+  out
+}
+
+///|
+fn find_name_index(names : Array[String], value : String) -> Int32? {
+  for i in 0..<names.length() {
+    if names[i] == value {
+      return Some(i)
+    }
+  }
+  None
+}
+
+///|
+fn collect_bool_ranges(
+  values : FixedArray[Bool],
+) -> Array[(Int32, Int32, Int32)] {
+  let out : Array[(Int32, Int32, Int32)] = []
+  let mut start : Int32 = -1
+  for cp in 0..<=max_codepoint {
+    let v = cp < max_codepoint && values[cp]
+    if start >= 0 && (cp == max_codepoint || !v) {
+      out.push((start, cp - 1, 1))
+      start = -1
+    }
+    if cp < max_codepoint && start < 0 && v {
+      start = cp
+    }
+  }
+  out
+}
+
+///|
+fn collect_int_ranges(
+  values : FixedArray[Int32],
+) -> Array[(Int32, Int32, Int32)] {
+  let out : Array[(Int32, Int32, Int32)] = []
+  let mut start : Int32 = -1
+  for cp in 0..<=max_codepoint {
+    let changed = if start >= 0 {
+      cp == max_codepoint || values[cp] != values[start]
+    } else {
+      false
+    }
+    if changed {
+      let val = values[start]
+      if val != 0 {
+        out.push((start, cp - 1, val))
+      }
+      start = -1
+    }
+    if cp < max_codepoint && start < 0 {
+      start = cp
+    }
+  }
+  out
+}
+
+///|
+async fn build_tables(
+  paths : Map[String, String],
+) -> Array[(String, Array[(Int32, Int32, Int32)])] {
+  // EastAsianWidth: 0 = other, 1 = W/F, 2 = A
+  let eaw : FixedArray[Byte] = FixedArray::make(max_codepoint, b'\x00')
+  for rec in parse_records(paths["EastAsianWidth.txt"]) {
+    let (a, b, f) = rec
+    let code : Byte = if f[0] == "W" || f[0] == "F" {
+      b'\x01'
+    } else if f[0] == "A" {
+      b'\x02'
+    } else {
+      b'\x00'
+    }
+    for cp in a..<=b {
+      eaw[cp] = code
+    }
+  }
+
+  let gc_zero : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  for rec in parse_records(paths["extracted/DerivedGeneralCategory.txt"]) {
+    let (a, b, f) = rec
+    let is_zero = f[0] == "Mn" || f[0] == "Me" || f[0] == "Cf"
+    for cp in a..<=b {
+      gc_zero[cp] = is_zero
+    }
+  }
+
+  let di : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  let incb : FixedArray[Int32] = FixedArray::make(max_codepoint, 0)
+  let unknown : Map[String, Unit] = Map([])
+  for rec in parse_records(paths["DerivedCoreProperties.txt"]) {
+    let (a, b, f) = rec
+    if f[0] == "Default_Ignorable_Code_Point" {
+      for cp in a..<=b {
+        di[cp] = true
+      }
+    } else if f[0] == "InCB" && f.length() >= 2 {
+      match find_name_index(incb_names, f[1]) {
+        Some(idx) =>
+          for cp in a..<=b {
+            incb[cp] = idx
+          }
+        None => unknown[f[1]] = ()
+      }
+    }
+  }
+
+  let ext : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  for rec in parse_records(paths["emoji/emoji-data.txt"]) {
+    let (a, b, f) = rec
+    if f[0] == "Extended_Pictographic" {
+      for cp in a..<=b {
+        ext[cp] = true
+      }
+    }
+  }
+
+  let gcb : FixedArray[Int32] = FixedArray::make(max_codepoint, 0)
+  for rec in parse_records(paths["auxiliary/GraphemeBreakProperty.txt"]) {
+    let (a, b, f) = rec
+    match find_name_index(gcb_names, f[0]) {
+      Some(idx) =>
+        for cp in a..<=b {
+          gcb[cp] = idx
+        }
+      None => unknown[f[0]] = ()
+    }
+  }
+
+  if !unknown.is_empty() {
+    let names : Array[String] = []
+    for k, _ in unknown {
+      names.push(k)
+    }
+    names.sort()
+    let joined = names.join(", ")
+    die("unknown property values: \{joined}")
+  }
+
+  let wide : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  let amb : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  let zero : FixedArray[Bool] = FixedArray::make(max_codepoint, false)
+  for cp in 0..<max_codepoint {
+    wide[cp] = eaw[cp] == b'\x01'
+    amb[cp] = eaw[cp] == b'\x02'
+    zero[cp] = gc_zero[cp] || di[cp]
+  }
+
+  [
+    ("wide", collect_bool_ranges(wide)),
+    ("ambiguous", collect_bool_ranges(amb)),
+    ("zero_width", collect_bool_ranges(zero)),
+    ("extended_pictographic", collect_bool_ranges(ext)),
+    ("gcb", collect_int_ranges(gcb)),
+    ("incb", collect_int_ranges(incb)),
+  ]
+}
+
+///|
+fn fmt_num(n : Int32) -> String {
+  if n > 9 {
+    "0x\{n.to_string(radix=16).to_upper()}"
+  } else {
+    n.to_string()
+  }
+}
+
+///|
+fn fmt_array(name : String, nums : Array[Int32]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("let \{name} : FixedArray[Int32] = [\n")
+  let per_line = 8
+  let mut i = 0
+  while i < nums.length() {
+    sb.write_string("  ")
+    let end = if i + per_line < nums.length() {
+      i + per_line
+    } else {
+      nums.length()
+    }
+    for j in i..<end {
+      if j > i {
+        sb.write_string(", ")
+      }
+      sb.write_string(fmt_num(nums[j]))
+    }
+    sb.write_string(",\n")
+    i = end
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///|
+fn render_tables(
+  version : String,
+  tables : Array[(String, Array[(Int32, Int32, Int32)])],
+) -> String {
+  let parts : Array[String] = [
+    "// Generated by tools/gen_unicode_tables.mbtx from the Unicode Character",
+    "// Database \{version}. Do not edit: change the generator and run it again.",
+    "",
+    "///|",
+    "/// The Unicode version the tables in this package are generated from.",
+    "pub let unicode_version : String = \"\{version}\"",
+  ]
+  for entry in tables {
+    let (name, rs) = entry
+    let firsts = rs.map(r => r.0)
+    let lasts = rs.map(r => r.1)
+    parts.push("")
+    parts.push("///|")
+    parts.push(fmt_array("\{name}_first", firsts))
+    parts.push("")
+    parts.push("///|")
+    parts.push(fmt_array("\{name}_last", lasts))
+    if name == "gcb" || name == "incb" {
+      let vals = rs.map(r => r.2)
+      parts.push("")
+      parts.push("///|")
+      parts.push(fmt_array("\{name}_value", vals))
+    }
+  }
+  parts.join("\n") + "\n"
+}
+
+///|
+async fn render_conformance(path : String, version : String) -> String {
+  let text = @fs.read_text(path)
+  let cps_all : Array[Int32] = []
+  let cps_off : Array[Int32] = [0]
+  let bnd_all : Array[Int32] = []
+  let bnd_off : Array[Int32] = [0]
+  for raw_line in text.split("\n") {
+    let without_comment = match raw_line.split_once("#") {
+      Some((before, _)) => before
+      None => raw_line
+    }
+    let line = without_comment.trim()
+    if line.length() == 0 {
+      continue
+    }
+    let mut n : Int32 = 0
+    for tok in split_ws(line) {
+      if tok == "\u{00F7}" {
+        bnd_all.push(n)
+      } else if tok == "\u{00D7}" {
+        ()
+      } else {
+        match parse_hex(tok) {
+          Some(cp) => {
+            cps_all.push(cp)
+            n += 1
+          }
+          None => die("invalid token '\{tok}' in \{path}")
+        }
+      }
+    }
+    cps_off.push(cps_all.length())
+    bnd_off.push(bnd_all.length())
+  }
+  let cases = cps_off.length() - 1
+  let parts : Array[String] = [
+    "// Generated by tools/gen_unicode_tables.mbtx from GraphemeBreakTest.txt of the",
+    "// Unicode Character Database \{version}. Do not edit.",
+    "",
+    "///|",
+    fmt_array("conformance_code_points", cps_all),
+    "",
+    "///|",
+    fmt_array("conformance_code_point_offsets", cps_off),
+    "",
+    "///|",
+    fmt_array("conformance_boundaries", bnd_all),
+    "",
+    "///|",
+    fmt_array("conformance_boundary_offsets", bnd_off),
+    "",
+    "///|",
+    "test \"GraphemeBreakTest.txt: every case\" {",
+    "  let cases = conformance_code_point_offsets.length() - 1",
+    "  assert_eq(cases, \{cases})",
+    "  for i in 0..<cases {",
+    "    let text = StringBuilder()",
+    "    for k in conformance_code_point_offsets[i]..<conformance_code_point_offsets[i + 1] {",
+    "      text.write_char(Int32::unsafe_to_char(conformance_code_points[k]))",
+    "    }",
+    "    let expected = []",
+    "    for k in conformance_boundary_offsets[i]..<conformance_boundary_offsets[i + 1] {",
+    "      expected.push(conformance_boundaries[k])",
+    "    }",
+    "    let actual = @ucd.cluster_boundaries(text.to_string())",
+    "    assert_eq((i, actual), (i, expected))",
+    "  }",
+    "}",
+  ]
+  parts.join("\n") + "\n"
+}
+
+///|
+fn is_ident_char(ch : Char) -> Bool {
+  (ch >= 'a' && ch <= 'z') ||
+  (ch >= 'A' && ch <= 'Z') ||
+  (ch >= '0' && ch <= '9') ||
+  ch == '_'
+}
+
+///|
+fn is_hex_digit(ch : Char) -> Bool {
+  (ch >= '0' && ch <= '9') ||
+  (ch >= 'a' && ch <= 'f') ||
+  (ch >= 'A' && ch <= 'F')
+}
+
+///|
+/// Extract the Unicode version and every FixedArray table from a .mbt file,
+/// independent of formatting/layout.
+fn arrays_of(text : String) -> (String?, Map[String, Array[Int32]]) {
+  let mut version : String? = None
+  let marker = "unicode_version : String = \""
+  match text.split_once(marker) {
+    Some((_, rest)) =>
+      match rest.split_once("\"") {
+        Some((v, _)) => version = Some(v.to_owned())
+        None => ()
+      }
+    None => ()
+  }
+
+  let tables : Map[String, Array[Int32]] = Map([])
+  let chars = text.to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    // Match `let <name> : FixedArray[<Type>] = [`
+    if i + 4 <= n &&
+      chars[i] == 'l' &&
+      chars[i + 1] == 'e' &&
+      chars[i + 2] == 't' &&
+      chars[i + 3] == ' ' {
+      let mut j = i + 4
+      let name_buf = StringBuilder()
+      while j < n && is_ident_char(chars[j]) {
+        name_buf.write_char(chars[j])
+        j += 1
+      }
+      let name = name_buf.to_string()
+      let prefix = " : FixedArray["
+      let mut matched = name.length() > 0 && j + prefix.length() <= n
+      if matched {
+        for k in 0..<prefix.length() {
+          if chars[j + k].to_int() != prefix.code_unit_at(k).to_int() {
+            matched = false
+            break
+          }
+        }
+      }
+      if matched {
+        j += prefix.length()
+        while j < n && is_ident_char(chars[j]) {
+          j += 1
+        }
+        let suffix = "] = ["
+        if j + suffix.length() <= n {
+          for k in 0..<suffix.length() {
+            if chars[j + k].to_int() != suffix.code_unit_at(k).to_int() {
+              matched = false
+              break
+            }
+          }
+        } else {
+          matched = false
+        }
+        if matched {
+          j += suffix.length()
+          let nums : Array[Int32] = []
+          while j < n && chars[j] != ']' {
+            if chars[j] == '0' &&
+              j + 1 < n &&
+              (chars[j + 1] == 'x' || chars[j + 1] == 'X') {
+              j += 2
+              let tok = StringBuilder()
+              while j < n && is_hex_digit(chars[j]) {
+                tok.write_char(chars[j])
+                j += 1
+              }
+              if parse_hex(tok.to_string()) is Some(v) {
+                nums.push(v)
+              }
+            } else if chars[j] >= '0' && chars[j] <= '9' {
+              let tok = StringBuilder()
+              while j < n && chars[j] >= '0' && chars[j] <= '9' {
+                tok.write_char(chars[j])
+                j += 1
+              }
+              if parse_dec(tok.to_string()) is Some(v) {
+                nums.push(v)
+              }
+            } else {
+              j += 1
+            }
+          }
+          tables[name] = nums
+          i = j + 1
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  (version, tables)
+}
+
+///|
+fn usage() -> String {
+  (
+    #|Usage: moon run tools/gen_unicode_tables.mbtx [OPTIONS]
+    #|
+    #|Options:
+    #|  --check      Fail if the checked-in generated files differ
+    #|  --ucd DIR    Directory for cached UCD files (default: tools/ucd/cache)
+    #|  -h, --help   Show this help message
+  )
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let sources_path = (root / @path.Path("tools/ucd/SOURCES")).to_string()
+  let out_path = (root / @path.Path("src/internal/ucd/tables.mbt")).to_string()
+  let test_out_path = (root /
+  @path.Path("src/internal/ucd/grapheme_break_conformance_test.mbt")).to_string()
+  let mut ucd_dir = root / @path.Path("tools/ucd/cache")
+  let mut check_only = false
+
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    let arg = args[i]
+    if arg == "--check" {
+      check_only = true
+    } else if arg == "--ucd" {
+      if i + 1 >= args.length() {
+        die("--ucd requires a directory argument")
+      }
+      i += 1
+      ucd_dir = @path.Path(args[i])
+    } else if arg.strip_prefix("--ucd=") is Some(dir) {
+      ucd_dir = @path.Path(dir.to_owned())
+    } else if arg == "-h" || arg == "--help" {
+      println(usage())
+      return
+    } else {
+      die("unknown argument: \{arg}\n\{usage()}")
+    }
+    i += 1
+  }
+
+  let (version, files) = read_sources(sources_path)
+  let paths = fetch_files(version, files, ucd_dir)
+  let text = render_tables(version, build_tables(paths))
+  let test_text = render_conformance(
+    paths["auxiliary/GraphemeBreakTest.txt"],
+    version,
+  )
+
+  if check_only {
+    let cur_tables_text = if @fs.exists(out_path) {
+      @fs.read_text(out_path)
+    } else {
+      ""
+    }
+    if arrays_of(cur_tables_text) != arrays_of(text) {
+      die(
+        "\{out_path} is out of date; run moon run tools/gen_unicode_tables.mbtx",
+      )
+    }
+    let cur_test_text = if @fs.exists(test_out_path) {
+      @fs.read_text(test_out_path)
+    } else {
+      ""
+    }
+    if arrays_of(cur_test_text).1 != arrays_of(test_text).1 {
+      die(
+        "\{test_out_path} is out of date; run moon run tools/gen_unicode_tables.mbtx",
+      )
+    }
+    println("tables are up to date")
+    return
+  }
+
+  @fs.write_text(out_path, text, create_mode=CreateOrTruncate)
+  @fs.write_text(test_out_path, test_text, create_mode=CreateOrTruncate)
+  println("wrote \{out_path} and \{test_out_path}")
+}

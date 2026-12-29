@@ -117,7 +117,7 @@ just fmt                                      # format MoonBit sources
 just check-all                                # check every backend
 just test-all                                 # wasm, wasm-gc, js, native; debug and release
 just ready                                    # everything before a pull request
-python3 tools/gen_unicode_tables.py --check   # generated Unicode tables are up to date
+moon run tools/gen_unicode_tables.mbtx --check  # generated Unicode tables are up to date
 ```
 
 The demo above is a [Remotion](https://www.remotion.dev/) composition fed by

@@ -17,6 +17,7 @@ pub extend Severity with Compare::{compare}
 ///|
 #deprecated("Use the comparison operators instead", skip_current_package=true)
 #doc(hidden)
+#warnings("-deprecated")
 pub extend Severity with Compare::{op_lt, op_le, op_gt, op_ge}
 
 ///|

@@ -1,0 +1,361 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+/// Regenerate .github/demo/src/scenes.json from the real local renderer.
+///
+/// 1. Renders every scene with `Report::render(..., color=true)` through a
+///    temporary test in the root package and parses the ANSI colours.
+/// 2. Lays every line out with `@cursor` (clusters and display widths) through a
+///    temporary test in the cursor package.
+/// 3. Writes one cell per grapheme cluster: text, column, width and colour.
+///
+/// The temporary test files are removed afterwards. Run from anywhere inside
+/// the repository:
+///
+///   moon run .github/demo/capture.mbtx
+let scenes_spec : Array[(String, String)] = [
+  (
+    "argv",
+    (
+      #|@err_marker.Report::new(Error, "unknown mode 'sovle'")
+      #|    .with_code("E01")
+      #|    .with_mark(@err_marker.Mark::primary(@err_marker.Span::new(3, 4), message="did you mean 'solve'?"))
+      #|    .render(@err_marker.Sequence::from_args(["sudoku", "export", "a.txt", "sovle", "out.txt"]), color=true)
+    ),
+  ),
+  (
+    "missing",
+    (
+      #|@err_marker.Report::new(Error, "export needs an output path")
+      #|    .with_mark(@err_marker.Mark::secondary(@err_marker.Span::new(1, 3)))
+      #|    .with_mark(@err_marker.Mark::primary(@err_marker.Span::point(3), message="here"))
+      #|    .render(@err_marker.Sequence::from_args(["sudoku", "export", "a.txt"]), color=true)
+    ),
+  ),
+  (
+    "cjk",
+    (
+      #|@err_marker.Report::new(Warning, "duplicate digit in row 1")
+      #|    .with_mark(@err_marker.Mark::primary(@err_marker.Span::new(4, 5), message="again here"))
+      #|    .with_mark(@err_marker.Mark::secondary(@err_marker.Span::new(1, 2), message="first"))
+      #|    .with_note("each digit appears once per row")
+      #|    .render(@err_marker.Sequence::from_string("数5独.5"), color=true)
+    ),
+  ),
+  (
+    "emoji",
+    (
+      #|@err_marker.Report::new(Error, "cannot split a grapheme cluster")
+      #|    .with_code("E42")
+      #|    .with_mark(@err_marker.Mark::primary(@err_marker.Span::new(4, 5), message="whole family"))
+      #|    .with_mark(@err_marker.Mark::secondary(@err_marker.Span::new(10, 11), message="e + U+0301"))
+      #|    .render(@err_marker.Sequence::from_string("hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} e\u{301}!"), color=true)
+    ),
+  ),
+]
+
+///|
+async fn[T] die(msg : String) -> T {
+  @stdio.stderr.text.write("\{msg}\n") catch {
+    _ => ()
+  }
+  @env.exit(1)
+}
+
+///|
+async fn find_repo_root() -> @path.Path {
+  let start = @env.current_dir().unwrap_or(".")
+  let mut dir = @path.Path(start)
+  while true {
+    if @fs.exists((dir / @path.Path(".github/demo/src")).to_string()) &&
+      @fs.exists((dir / @path.Path("moon.mod")).to_string()) {
+      return dir
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      die(
+        "could not find repository root (.github/demo/src and moon.mod) from \{start}",
+      )
+    }
+    dir = parent
+  }
+  dir
+}
+
+///|
+fn mbt_string_literal(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  for ch in s {
+    let cp = ch.to_int()
+    if ch == '"' || ch == '\\' {
+      sb.write_char('\\')
+      sb.write_char(ch)
+    } else if cp < 0x20 || cp > 0x7E {
+      sb.write_string("\\u{\{cp.to_string(radix=16).to_upper()}}")
+    } else {
+      sb.write_char(ch)
+    }
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+///|
+async fn moon_test(root : @path.Path, pkg : String) -> String {
+  let res = @process.run(
+    "moon",
+    ["test", "-p", pkg],
+    cwd=root.to_string(),
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    let err_out = res.stderr_text() catch { _ => "" }
+    let std_out = res.stdout_text() catch { _ => "" }
+    fail(
+      "moon test -p \{pkg} failed (exit \{res.exit_code}):\n\{std_out}\{err_out}",
+    )
+  }
+  res.stdout_text()
+}
+
+///|
+fn sgr_color(code : String) -> String? {
+  match code {
+    "0" => None
+    "1;31" => Some("error")
+    "1;33" => Some("warning")
+    "34" => Some("secondary")
+    "1" => Some("bold")
+    _ => None
+  }
+}
+
+///|
+fn parse_ansi_line(line : StringView) -> (String, Array[(Char, String?)]) {
+  let chars = line.to_array()
+  let n = chars.length()
+  let plain = StringBuilder()
+  let styled : Array[(Char, String?)] = []
+  let mut color : String? = None
+  let mut i = 0
+  while i < n {
+    if chars[i] == '\u{1B}' && i + 1 < n && chars[i + 1] == '[' {
+      let mut j = i + 2
+      let code_buf = StringBuilder()
+      while j < n && ((chars[j] >= '0' && chars[j] <= '9') || chars[j] == ';') {
+        code_buf.write_char(chars[j])
+        j += 1
+      }
+      if j < n && chars[j] == 'm' && !code_buf.is_empty() {
+        color = sgr_color(code_buf.to_string())
+        i = j + 1
+        continue
+      }
+    }
+    plain.write_char(chars[i])
+    styled.push((chars[i], color))
+    i += 1
+  }
+  (plain.to_string(), styled)
+}
+
+///|
+fn parse_int(s : StringView) -> Int32? {
+  if s.length() == 0 {
+    return None
+  }
+  let mut acc : Int32 = 0
+  for ch in s {
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    acc = acc * 10 + (ch.to_int() - '0'.to_int())
+  }
+  Some(acc)
+}
+
+///|
+fn split_ws(s : StringView) -> Array[String] {
+  let out : Array[String] = []
+  let buf = StringBuilder()
+  for ch in s {
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+      if !buf.is_empty() {
+        out.push(buf.to_string())
+        buf.reset()
+      }
+    } else {
+      buf.write_char(ch)
+    }
+  }
+  if !buf.is_empty() {
+    out.push(buf.to_string())
+  }
+  out
+}
+
+///|
+async fn render_scenes(
+  root : @path.Path,
+) -> Array[(String, Array[(String, Array[(Char, String?)])])] {
+  let render_test = (root / @path.Path("src/zz_demo_capture_test.mbt")).to_string()
+  let body : Array[String] = ["///|", "test \"demo capture\" {"]
+  for entry in scenes_spec {
+    let (name, expr) = entry
+    body.push("  println(\"@@@ \{name}\")")
+    body.push("  println(\{expr})")
+  }
+  body.push("}")
+  @fs.write_text(
+    render_test,
+    body.join("\n") + "\n",
+    create_mode=CreateOrTruncate,
+  )
+  let out = {
+    defer @fs.remove(render_test, allow_missing=true)
+    moon_test(root, "KCN-judu/err_marker")
+  }
+  let after_marker = match out.split_once("@@@ ") {
+    Some((_, rest)) => rest
+    None => die("unexpected moon test output: missing '@@@ ' marker")
+  }
+  let result : Array[(String, Array[(String, Array[(Char, String?)])])] = []
+  for block in after_marker.split("@@@ ") {
+    let (name_raw, text) = match block.split_once("\n") {
+      Some((n, t)) => (n, t)
+      None => (block, ""[:])
+    }
+    let lines : Array[(String, Array[(Char, String?)])] = []
+    for raw_line in text.split("\n") {
+      let line = raw_line.trim_end(chars="\r")
+      if line.has_prefix("Total tests") || line.length() == 0 {
+        break
+      }
+      lines.push(parse_ansi_line(line))
+    }
+    result.push((name_raw.trim().to_owned(), lines))
+  }
+  result
+}
+
+///|
+async fn layout_scenes(
+  root : @path.Path,
+  scenes : Array[(String, Array[(String, Array[(Char, String?)])])],
+) -> Map[(String, Int32), Array[(Int32, Int32, Int32)]] {
+  let layout_test = (root / @path.Path("src/cursor/zz_demo_layout_test.mbt")).to_string()
+  let body : Array[String] = [
+    "///|", "test \"demo layout\" {", "  let m = @cursor.Model::new()",
+  ]
+  for entry in scenes {
+    let (name, lines) = entry
+    for i in 0..<lines.length() {
+      let (plain, _) = lines[i]
+      body.push("  println(\"@@ \{name} \{i}\")")
+      body.push("  let mut col = 0")
+      body.push("  for g in @cursor.clusters(\{mbt_string_literal(plain)}) {")
+      body.push("    let w = m.cluster_width(g)")
+      body.push("    println(\"\\{col} \\{w} \\{g.to_array().length()}\")")
+      body.push("    col += w")
+      body.push("  }")
+    }
+  }
+  body.push("}")
+  @fs.write_text(
+    layout_test,
+    body.join("\n") + "\n",
+    create_mode=CreateOrTruncate,
+  )
+  let out = {
+    defer @fs.remove(layout_test, allow_missing=true)
+    moon_test(root, "KCN-judu/err_marker/cursor")
+  }
+  let after_marker = match out.split_once("@@ ") {
+    Some((_, rest)) => "@@ " + rest.to_owned()
+    None => die("unexpected moon test output: missing '@@ ' marker")
+  }
+  let lay : Map[(String, Int32), Array[(Int32, Int32, Int32)]] = Map([])
+  let mut cur_key : (String, Int32)? = None
+  for raw_line in after_marker.split("\n") {
+    let line = raw_line.trim()
+    if line.has_prefix("@@ ") {
+      let toks = split_ws(line)
+      if toks.length() == 3 && parse_int(toks[2]) is Some(idx) {
+        let key = (toks[1], idx)
+        lay[key] = []
+        cur_key = Some(key)
+      }
+    } else if cur_key is Some(key) {
+      let toks = split_ws(line)
+      if toks.length() == 3 {
+        match (parse_int(toks[0]), parse_int(toks[1]), parse_int(toks[2])) {
+          (Some(col), Some(w), Some(k)) => lay[key].push((col, w, k))
+          _ => ()
+        }
+      }
+    }
+  }
+  lay
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let out_path = (root / @path.Path(".github/demo/src/scenes.json")).to_string()
+  let scenes = render_scenes(root)
+  let lay = layout_scenes(root, scenes)
+  let result : Map[String, @json.Json] = Map([])
+  for entry in scenes {
+    let (name, lines) = entry
+    let rows : Array[@json.Json] = []
+    for i in 0..<lines.length() {
+      let (_, styled) = lines[i]
+      let cells : Array[@json.Json] = []
+      let mut p : Int32 = 0
+      for item in lay[(name, i)] {
+        let (col, w, k) = item
+        let sb = StringBuilder()
+        for j in 0..<k {
+          sb.write_char(styled[p + j].0)
+        }
+        let text = sb.to_string()
+        let color = styled[p].1
+        p += k
+        if text != " " {
+          let color_json : @json.Json = match color {
+            Some(c) => @json.Json::string(c)
+            None => @json.null
+          }
+          cells.push(
+            @json.Json::object({
+              "t": @json.Json::string(text),
+              "col": @json.Json::number(col.to_double()),
+              "w": @json.Json::number(w.to_double()),
+              "c": color_json,
+            }),
+          )
+        }
+      }
+      rows.push(@json.Json::array(cells))
+    }
+    result[name] = @json.Json::array(rows)
+  }
+  @fs.write_text(
+    out_path,
+    @json.Json::object(result).stringify(),
+    create_mode=CreateOrTruncate,
+  )
+  println("wrote \{out_path}")
+}

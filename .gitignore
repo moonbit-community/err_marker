@@ -16,5 +16,5 @@ coverage_summary.txt
 .aider*
 CLAUDE.local.md
 
-# Downloaded UCD files (tools/gen_unicode_tables.py)
+# Downloaded UCD files (tools/gen_unicode_tables.mbtx)
 tools/ucd/cache/
