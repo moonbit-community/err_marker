@@ -177,15 +177,15 @@ request that touches `doc/`.
 ## Unicode tables
 
 `src/internal/ucd/tables.mbt` is generated from the Unicode Character
-Database by `tools/gen_unicode_tables.py`. The Unicode version and the sha256
+Database by `tools/gen_unicode_tables.mbtx`. The Unicode version and the sha256
 of every input file are pinned in `tools/ucd/SOURCES`; the script downloads
 the files into `tools/ucd/cache/` (ignored by git) and refuses a file whose
 hash differs. Never edit the generated file by hand:
 
 ```bash
-python3 tools/gen_unicode_tables.py          # regenerate
+moon run tools/gen_unicode_tables.mbtx          # regenerate
 moon fmt
-python3 tools/gen_unicode_tables.py --check  # what CI runs
+moon run tools/gen_unicode_tables.mbtx --check  # what CI runs
 ```
 
 `--check` compares the Unicode version and the numbers in every table, not
